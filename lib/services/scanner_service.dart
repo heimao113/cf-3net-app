@@ -18,15 +18,15 @@ class ScannerConfig {
   final int localTopN; // 0 表示不限制，给多少测多少
   final int globalpingDelaySec;
   final bool enableMtrRoute;
-  final bool skipLocalPrescreen;
+  final bool verifyCfProxy;
   final String globalpingToken;
 
   const ScannerConfig({
-    this.concurrency = 30,
+    this.concurrency = 200,
     this.localTopN = 0,
     this.globalpingDelaySec = 3,
     this.enableMtrRoute = false,
-    this.skipLocalPrescreen = true,
+    this.verifyCfProxy = true,
     this.globalpingToken = '',
   });
 }
@@ -173,14 +173,14 @@ class ScannerService {
     _cancelled = false;
     if (candidates.isEmpty) return [];
 
-    // 阶段 1：默认直接全量测三网（给多少测多少，不丢弃任何 IP）
+    // 阶段 1：并发验证真实 Cloudflare 反代可用性（TLS + /cdn-cgi/trace，裸 IP 直连不走 DNS 免疫 FakeIP）
     final List<(CandidateIp, double?)> selected = [];
     final maxLimit = config.localTopN; // 0 表示不限制
-    if (config.skipLocalPrescreen) {
+    if (!config.verifyCfProxy) {
       onLog(
         maxLimit > 0
-            ? '跳过本地初筛，选取前 $maxLimit 个进入三网实测...'
-            : '全量直测模式：共 ${candidates.length} 个候选 IP，全部进入三网实测（不筛选截断）...',
+            ? '已关闭 CF 反代校验，选取前 $maxLimit 个直接进入三网实测...'
+            : '已关闭 CF 反代校验：共 ${candidates.length} 个候选 IP 全部进入三网实测...',
       );
       for (final c in candidates) {
         selected.add((c, null));
@@ -188,8 +188,10 @@ class ScannerService {
       }
       onProgress(0.2);
     } else {
-      onLog('阶段 1/2：本地并发测速 ${candidates.length} 个候选 IP (并发 ${config.concurrency})...');
-      final localHits = <(CandidateIp, double?)>[];
+      onLog(
+        '阶段 1/2：${config.concurrency} 并发验证 ${candidates.length} 个候选 IP 的 Cloudflare 反代真伪 (/cdn-cgi/trace)...',
+      );
+      final validHits = <(CandidateIp, double)>[];
       var done = 0;
 
       for (var i = 0; i < candidates.length; i += config.concurrency) {
@@ -198,27 +200,38 @@ class ScannerService {
           i,
           min(i + config.concurrency, candidates.length),
         );
-        final rtts = await Future.wait(
-          batch.map((c) => _tcpPing(c.ip, c.port)),
+        final checks = await Future.wait(
+          batch.map((c) => _verifyCfProxy(c.ip, c.port)),
         );
         for (var j = 0; j < batch.length; j++) {
-          localHits.add((batch[j], rtts[j]));
+          final hit = checks[j];
+          if (hit != null) {
+            final orig = batch[j];
+            final mergedTag =
+                orig.tag.isNotEmpty ? '${hit.$2}-${orig.tag}' : hit.$2;
+            validHits.add((
+              CandidateIp(orig.ip, port: orig.port, tag: mergedTag),
+              hit.$1,
+            ));
+          }
         }
         done += batch.length;
         onProgress(0.3 * (done / candidates.length));
       }
 
-      localHits.sort((a, b) => (a.$2 ?? 99999.0).compareTo(b.$2 ?? 99999.0));
-      onLog('本地测速完成，共 ${localHits.length} 个 IP 全部进入三网实测。');
+      validHits.sort((a, b) => a.$2.compareTo(b.$2));
+      onLog(
+        'CF 反代验证完成：有效活反代 ${validHits.length}/${candidates.length} 个（已自动剔除死端口/假反代）。',
+      );
 
-      for (final item in localHits) {
+      for (final item in validHits) {
         selected.add((item.$1, item.$2));
         if (maxLimit > 0 && selected.length >= maxLimit) break;
       }
     }
 
     if (selected.isEmpty || _cancelled) {
-      onLog(_cancelled ? '任务已手动停止。' : '未发现本地连通 IP，建议关闭代理或开启“跳过本地初筛”。');
+      onLog(_cancelled ? '任务已手动停止。' : '未发现有效 Cloudflare 反代 IP（可关闭“CF 反代真伪校验”直接测三网）。');
       return [];
     }
 
@@ -269,19 +282,52 @@ class ScannerService {
     return results;
   }
 
-  Future<double?> _tcpPing(String ip, int port) async {
+  /// 裸 IP 直连 TLS + /cdn-cgi/trace 校验是否为真实活着的 Cloudflare 反代，并提取机房代码 colo
+  Future<(double, String)?> _verifyCfProxy(String ip, int port) async {
     final sw = Stopwatch()..start();
+    Socket? raw;
+    SecureSocket? tls;
     try {
-      final sock = await Socket.connect(
+      raw = await Socket.connect(
         ip,
         port,
-        timeout: const Duration(milliseconds: 1500),
+        timeout: const Duration(milliseconds: 2000),
       );
+      tls = await SecureSocket.secure(
+        raw,
+        host: 'speed.cloudflare.com',
+        onBadCertificate: (_) => true,
+      ).timeout(const Duration(milliseconds: 2500));
       sw.stop();
-      sock.destroy();
-      return double.parse((sw.elapsedMicroseconds / 1000.0).toStringAsFixed(1));
+      final rtt =
+          double.parse((sw.elapsedMicroseconds / 1000.0).toStringAsFixed(1));
+
+      tls.write(
+        'GET /cdn-cgi/trace HTTP/1.1\r\n'
+        'Host: speed.cloudflare.com\r\n'
+        'User-Agent: cf-3net-app/1.2\r\n'
+        'Connection: close\r\n\r\n',
+      );
+      await tls.flush();
+
+      final chunks = <int>[];
+      await for (final data in tls.timeout(const Duration(milliseconds: 2500))) {
+        chunks.addAll(data);
+        if (chunks.length > 2048) break;
+      }
+      final resp = utf8.decode(chunks, allowMalformed: true);
+      final coloMatch = RegExp(r'colo=([A-Z]{3})').firstMatch(resp);
+      if (coloMatch == null) return null;
+      return (rtt, coloMatch.group(1)!);
     } catch (_) {
       return null;
+    } finally {
+      try {
+        tls?.destroy();
+      } catch (_) {}
+      try {
+        raw?.destroy();
+      } catch (_) {}
     }
   }
 

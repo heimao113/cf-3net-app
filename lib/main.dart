@@ -61,11 +61,11 @@ class _HomeShellState extends State<HomeShell> {
   double _progress = 0.0;
 
   // 防风控与扫描设置
-  int _concurrency = 30;
+  int _concurrency = 200;
   int _localTopN = 0; // 0 = 不限制，给多少测多少
   int _gpDelaySec = 3;
   bool _enableMtr = false;
-  bool _skipLocal = true;
+  bool _verifyCfProxy = true;
   final _gpTokenCtrl = TextEditingController();
 
   // Cloudflare Workers & VLESS 设置
@@ -101,11 +101,11 @@ class _HomeShellState extends State<HomeShell> {
   Future<void> _loadPrefs() async {
     final p = await SharedPreferences.getInstance();
     setState(() {
-      _concurrency = p.getInt('concurrency') ?? 30;
+      _concurrency = p.getInt('concurrency') ?? 200;
       _localTopN = p.getInt('localTopN') ?? 0;
       _gpDelaySec = p.getInt('gpDelaySec') ?? 3;
       _enableMtr = p.getBool('enableMtr') ?? false;
-      _skipLocal = p.getBool('skipLocal') ?? true;
+      _verifyCfProxy = p.getBool('verifyCfProxy') ?? true;
       _gpTokenCtrl.text = p.getString('gpToken') ?? '';
       _cfAccountCtrl.text = p.getString('cfAccount') ?? '';
       _cfTokenCtrl.text = p.getString('cfToken') ?? '';
@@ -123,7 +123,7 @@ class _HomeShellState extends State<HomeShell> {
     await p.setInt('localTopN', _localTopN);
     await p.setInt('gpDelaySec', _gpDelaySec);
     await p.setBool('enableMtr', _enableMtr);
-    await p.setBool('skipLocal', _skipLocal);
+    await p.setBool('verifyCfProxy', _verifyCfProxy);
     await p.setString('gpToken', _gpTokenCtrl.text.trim());
     await p.setString('cfAccount', _cfAccountCtrl.text.trim());
     await p.setString('cfToken', _cfTokenCtrl.text.trim());
@@ -186,7 +186,7 @@ class _HomeShellState extends State<HomeShell> {
       localTopN: _localTopN,
       globalpingDelaySec: _gpDelaySec,
       enableMtrRoute: _enableMtr,
-      skipLocalPrescreen: _skipLocal,
+      verifyCfProxy: _verifyCfProxy,
       globalpingToken: _gpTokenCtrl.text.trim(),
     );
 
@@ -481,10 +481,10 @@ class _HomeShellState extends State<HomeShell> {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Switch(
-                          value: _skipLocal,
-                          onChanged: (v) => setState(() => _skipLocal = v),
+                          value: _verifyCfProxy,
+                          onChanged: (v) => setState(() => _verifyCfProxy = v),
                         ),
-                        const Text('跳过本地初筛 (本机开代理时勾选)'),
+                        const Text('CF 反代真伪校验 (过滤死端口/假反代)'),
                       ],
                     ),
                   ],
@@ -853,12 +853,12 @@ class _HomeShellState extends State<HomeShell> {
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 12),
-                Text('本地 TCP 初筛并发数：$_concurrency'),
+                Text('并发测速与反代校验线程数：$_concurrency'),
                 Slider(
-                  value: _concurrency.toDouble(),
+                  value: _concurrency.clamp(10, 200).toDouble(),
                   min: 10,
-                  max: 80,
-                  divisions: 7,
+                  max: 200,
+                  divisions: 19,
                   onChanged: (v) => setState(() => _concurrency = v.round()),
                 ),
                 Text(
