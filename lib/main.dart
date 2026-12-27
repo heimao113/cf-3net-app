@@ -148,9 +148,9 @@ class _HomeShellState extends State<HomeShell> {
     );
     if (res.isEmpty) return;
     final picked = res.first;
-    final text = picked.bytes != null
-        ? utf8.decode(picked.bytes!, allowMalformed: true)
-        : (picked.path != null ? await File(picked.path!).readAsString() : '');
+    final path = picked.path;
+    if (path == null || path.isEmpty) return;
+    final text = await File(path).readAsString();
     if (text.isEmpty) return;
     setState(() {
       _presetMode = 'custom';
