@@ -54,6 +54,7 @@ class _HomeShellState extends State<HomeShell> {
   // 扫描状态
   final _scanner = ScannerService();
   final _customInputCtrl = TextEditingController();
+  final _logScrollCtrl = ScrollController();
   final _logs = <String>[];
   final _results = <IpScanResult>[];
   String _presetMode = 'seeds';
@@ -94,6 +95,7 @@ class _HomeShellState extends State<HomeShell> {
   @override
   void dispose() {
     _customInputCtrl.dispose();
+    _logScrollCtrl.dispose();
     _gpTokenCtrl.dispose();
     _cfAccountCtrl.dispose();
     _cfTokenCtrl.dispose();
@@ -205,7 +207,17 @@ class _HomeShellState extends State<HomeShell> {
       config: cfg,
       onLog: (line) {
         if (!mounted) return;
-        setState(() => _logs.add(line));
+        setState(() {
+          _logs.add(line);
+          if (_logs.length > 1000) {
+            _logs.removeRange(0, _logs.length - 1000);
+          }
+        });
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (_logScrollCtrl.hasClients) {
+            _logScrollCtrl.jumpTo(_logScrollCtrl.position.maxScrollExtent);
+          }
+        });
       },
       onProgress: (p) {
         if (!mounted) return;
@@ -633,6 +645,7 @@ class _HomeShellState extends State<HomeShell> {
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: ListView.builder(
+                    controller: _logScrollCtrl,
                     itemCount: _logs.length,
                     itemBuilder: (_, i) => Text(
                       _logs[i],

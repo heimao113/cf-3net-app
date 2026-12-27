@@ -208,6 +208,7 @@ class ScannerService {
         final checks = await Future.wait(
           batch.map((c) => _verifyCfProxy(c.ip, c.port)),
         );
+        final batchHits = <String>[];
         for (var j = 0; j < batch.length; j++) {
           final hit = checks[j];
           if (hit != null) {
@@ -218,10 +219,21 @@ class ScannerService {
               CandidateIp(orig.ip, port: orig.port, tag: mergedTag),
               hit.$1,
             ));
+            if (batchHits.length < 2) {
+              batchHits.add(
+                '${orig.ip}:${orig.port}[${hit.$2} ${hit.$1.toStringAsFixed(0)}ms]',
+              );
+            }
           }
         }
         done += batch.length;
         onProgress(0.3 * (done / candidates.length));
+        final sampleText = batchHits.isNotEmpty
+            ? ' | 命中: ${batchHits.join(", ")}'
+            : '';
+        onLog(
+          '[反代校验] $done/${candidates.length} | 有效活反代: ${validHits.length} 个$sampleText',
+        );
       }
 
       validHits.sort((a, b) => a.$2.compareTo(b.$2));
