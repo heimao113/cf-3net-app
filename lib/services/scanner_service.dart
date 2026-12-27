@@ -22,7 +22,7 @@ class ScannerConfig {
   final String globalpingToken;
 
   const ScannerConfig({
-    this.concurrency = 200,
+    this.concurrency = 50,
     this.localTopN = 0,
     this.globalpingDelaySec = 3,
     this.enableMtrRoute = false,

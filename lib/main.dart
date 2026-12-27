@@ -61,7 +61,7 @@ class _HomeShellState extends State<HomeShell> {
   double _progress = 0.0;
 
   // 防风控与扫描设置
-  int _concurrency = 200;
+  int _concurrency = 50;
   int _localTopN = 0; // 0 = 不限制，给多少测多少
   int _gpDelaySec = 3;
   bool _enableMtr = false;
@@ -101,7 +101,7 @@ class _HomeShellState extends State<HomeShell> {
   Future<void> _loadPrefs() async {
     final p = await SharedPreferences.getInstance();
     setState(() {
-      _concurrency = p.getInt('concurrency') ?? 200;
+      _concurrency = p.getInt('concurrency') ?? 50;
       _localTopN = p.getInt('localTopN') ?? 0;
       _gpDelaySec = p.getInt('gpDelaySec') ?? 3;
       _enableMtr = p.getBool('enableMtr') ?? false;
@@ -855,10 +855,10 @@ class _HomeShellState extends State<HomeShell> {
                 const SizedBox(height: 12),
                 Text('并发测速与反代校验线程数：$_concurrency'),
                 Slider(
-                  value: _concurrency.clamp(10, 200).toDouble(),
+                  value: _concurrency.clamp(10, 100).toDouble(),
                   min: 10,
-                  max: 200,
-                  divisions: 19,
+                  max: 100,
+                  divisions: 9,
                   onChanged: (v) => setState(() => _concurrency = v.round()),
                 ),
                 Text(
@@ -867,10 +867,10 @@ class _HomeShellState extends State<HomeShell> {
                       : '每轮测三网数量上限：$_localTopN 个',
                 ),
                 Slider(
-                  value: _localTopN.toDouble(),
+                  value: _localTopN.clamp(0, 200).toDouble(),
                   min: 0,
-                  max: 50,
-                  divisions: 50,
+                  max: 200,
+                  divisions: 40,
                   onChanged: (v) => setState(() => _localTopN = v.round()),
                 ),
                 Text('Globalping 每次请求间隔：$_gpDelaySec 秒（防 429 限流）'),
