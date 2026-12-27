@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -145,13 +146,17 @@ class _HomeShellState extends State<HomeShell> {
       type: FileType.custom,
       allowedExtensions: ['txt', 'csv'],
     );
-    if (res == null || res.files.single.path == null) return;
-    final text = await File(res.files.single.path!).readAsString();
+    if (res.isEmpty) return;
+    final picked = res.first;
+    final text = picked.bytes != null
+        ? utf8.decode(picked.bytes!, allowMalformed: true)
+        : (picked.path != null ? await File(picked.path!).readAsString() : '');
+    if (text.isEmpty) return;
     setState(() {
       _presetMode = 'custom';
       _customInputCtrl.text = text;
     });
-    _snack('已导入文件：${res.files.single.name}');
+    _snack('已导入文件：${picked.name}');
   }
 
   Future<void> _startScan() async {
@@ -234,19 +239,20 @@ class _HomeShellState extends State<HomeShell> {
     final fileName = csv ? 'ip-3net-best.csv' : 'ip-3net-best.txt';
 
     try {
-      String? savePath;
-      if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
-        savePath = await FilePicker.saveFile(
-          dialogTitle: '保存三网优选 IP 文件',
-          fileName: fileName,
-        );
+      final bytes = Uint8List.fromList(utf8.encode(content));
+      final savedUri = await FilePicker.saveFile(
+        dialogTitle: '保存三网优选 IP 文件',
+        fileName: fileName,
+        bytes: bytes,
+      );
+      if (savedUri != null) {
+        _snack('已导出到：$savedUri');
+        return;
       }
-      if (savePath == null) {
-        final dir = await getApplicationDocumentsDirectory();
-        savePath = '${dir.path}${Platform.pathSeparator}$fileName';
-      }
-      await File(savePath).writeAsString(content);
-      _snack('已导出到：$savePath');
+      final dir = await getApplicationDocumentsDirectory();
+      final fallbackPath = '${dir.path}${Platform.pathSeparator}$fileName';
+      await File(fallbackPath).writeAsString(content);
+      _snack('已导出到：$fallbackPath');
     } catch (e) {
       await Clipboard.setData(ClipboardData(text: content));
       _snack('写入文件失败，已自动复制到剪贴板 ($e)');
