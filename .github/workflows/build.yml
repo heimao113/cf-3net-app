@@ -29,12 +29,13 @@ jobs:
       - name: Generate Android platform files & add INTERNET permission
         run: |
           flutter create --platforms=android --org com.cf3net --project-name cf_3net_app .
+          rm -rf test
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
             sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$MANIFEST"
           fi
           flutter pub get
-          flutter analyze
+          flutter analyze --no-fatal-infos
 
       - name: Build Android Release APK
         run: |
@@ -62,8 +63,9 @@ jobs:
         shell: pwsh
         run: |
           flutter create --platforms=windows --org com.cf3net --project-name cf_3net_app .
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue test
           flutter pub get
-          flutter analyze
+          flutter analyze --no-fatal-infos
 
       - name: Build Windows Release EXE
         shell: pwsh

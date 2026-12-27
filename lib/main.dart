@@ -597,7 +597,7 @@ class _HomeShellState extends State<HomeShell> {
               : ListView.separated(
                   padding: const EdgeInsets.all(12),
                   itemCount: _results.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 8),
+                  separatorBuilder: (_, _) => const SizedBox(height: 8),
                   itemBuilder: (_, i) {
                     final r = _results[i];
                     final isS = r.grade.startsWith('S');
