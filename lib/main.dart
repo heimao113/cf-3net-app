@@ -141,7 +141,7 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   Future<void> _importFile() async {
-    final res = await FilePicker.platform.pickFiles(
+    final res = await FilePicker.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['txt', 'csv'],
     );
@@ -236,7 +236,7 @@ class _HomeShellState extends State<HomeShell> {
     try {
       String? savePath;
       if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
-        savePath = await FilePicker.platform.saveFile(
+        savePath = await FilePicker.saveFile(
           dialogTitle: '保存三网优选 IP 文件',
           fileName: fileName,
         );
