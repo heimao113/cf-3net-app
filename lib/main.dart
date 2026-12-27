@@ -1,0 +1,899 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'models/ip_result.dart';
+import 'services/cf_worker_service.dart';
+import 'services/scanner_service.dart';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const Cf3NetApp());
+}
+
+class Cf3NetApp extends StatelessWidget {
+  const Cf3NetApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'CF-3Net 三网优选',
+      debugShowCheckedModeBanner: false,
+      themeMode: ThemeMode.system,
+      theme: ThemeData(
+        useMaterial3: true,
+        colorSchemeSeed: const Color(0xFF0EA5E9),
+        brightness: Brightness.light,
+      ),
+      darkTheme: ThemeData(
+        useMaterial3: true,
+        colorSchemeSeed: const Color(0xFF38BDF8),
+        brightness: Brightness.dark,
+      ),
+      home: const HomeShell(),
+    );
+  }
+}
+
+class HomeShell extends StatefulWidget {
+  const HomeShell({super.key});
+
+  @override
+  State<HomeShell> createState() => _HomeShellState();
+}
+
+class _HomeShellState extends State<HomeShell> {
+  int _tabIndex = 0;
+
+  // 扫描状态
+  final _scanner = ScannerService();
+  final _customInputCtrl = TextEditingController();
+  final _logs = <String>[];
+  final _results = <IpScanResult>[];
+  String _presetMode = 'seeds';
+  bool _scanning = false;
+  double _progress = 0.0;
+
+  // 防风控与扫描设置
+  int _concurrency = 30;
+  int _localTopN = 8;
+  int _gpDelaySec = 3;
+  bool _enableMtr = false;
+  bool _skipLocal = false;
+  final _gpTokenCtrl = TextEditingController();
+
+  // Cloudflare Workers & VLESS 设置
+  final _cfAccountCtrl = TextEditingController();
+  final _cfTokenCtrl = TextEditingController();
+  final _cfWorkerNameCtrl = TextEditingController(text: 'cf3net-vless');
+  final _cfCustomDomainCtrl = TextEditingController();
+  final _cfProxyIpCtrl = TextEditingController();
+  final _uuidCtrl = TextEditingController(text: CfWorkerService.generateUuidV4());
+  String _deployedHost = '';
+  bool _deploying = false;
+  List<String> _vlessLinks = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPrefs();
+  }
+
+  @override
+  void dispose() {
+    _customInputCtrl.dispose();
+    _gpTokenCtrl.dispose();
+    _cfAccountCtrl.dispose();
+    _cfTokenCtrl.dispose();
+    _cfWorkerNameCtrl.dispose();
+    _cfCustomDomainCtrl.dispose();
+    _cfProxyIpCtrl.dispose();
+    _uuidCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadPrefs() async {
+    final p = await SharedPreferences.getInstance();
+    setState(() {
+      _concurrency = p.getInt('concurrency') ?? 30;
+      _localTopN = p.getInt('localTopN') ?? 8;
+      _gpDelaySec = p.getInt('gpDelaySec') ?? 3;
+      _enableMtr = p.getBool('enableMtr') ?? false;
+      _skipLocal = p.getBool('skipLocal') ?? false;
+      _gpTokenCtrl.text = p.getString('gpToken') ?? '';
+      _cfAccountCtrl.text = p.getString('cfAccount') ?? '';
+      _cfTokenCtrl.text = p.getString('cfToken') ?? '';
+      _cfWorkerNameCtrl.text = p.getString('cfWorkerName') ?? 'cf3net-vless';
+      _cfCustomDomainCtrl.text = p.getString('cfCustomDomain') ?? '';
+      _cfProxyIpCtrl.text = p.getString('cfProxyIp') ?? '';
+      _uuidCtrl.text = p.getString('vlessUuid') ?? CfWorkerService.generateUuidV4();
+      _deployedHost = p.getString('deployedHost') ?? '';
+    });
+  }
+
+  Future<void> _savePrefs() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setInt('concurrency', _concurrency);
+    await p.setInt('localTopN', _localTopN);
+    await p.setInt('gpDelaySec', _gpDelaySec);
+    await p.setBool('enableMtr', _enableMtr);
+    await p.setBool('skipLocal', _skipLocal);
+    await p.setString('gpToken', _gpTokenCtrl.text.trim());
+    await p.setString('cfAccount', _cfAccountCtrl.text.trim());
+    await p.setString('cfToken', _cfTokenCtrl.text.trim());
+    await p.setString('cfWorkerName', _cfWorkerNameCtrl.text.trim());
+    await p.setString('cfCustomDomain', _cfCustomDomainCtrl.text.trim());
+    await p.setString('cfProxyIp', _cfProxyIpCtrl.text.trim());
+    await p.setString('vlessUuid', _uuidCtrl.text.trim());
+    await p.setString('deployedHost', _deployedHost);
+  }
+
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(msg), behavior: SnackBarBehavior.floating),
+    );
+  }
+
+  Future<void> _importFile() async {
+    final res = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['txt', 'csv'],
+    );
+    if (res == null || res.files.single.path == null) return;
+    final text = await File(res.files.single.path!).readAsString();
+    setState(() {
+      _presetMode = 'custom';
+      _customInputCtrl.text = text;
+    });
+    _snack('已导入文件：${res.files.single.name}');
+  }
+
+  Future<void> _startScan() async {
+    if (_scanning) return;
+    await _savePrefs();
+
+    List<CandidateIp> cands;
+    if (_presetMode == 'custom') {
+      cands = ScannerService.parseCandidates(_customInputCtrl.text);
+      if (cands.isEmpty) {
+        _snack('请先粘贴或导入包含 IP / CIDR 的内容');
+        return;
+      }
+    } else {
+      cands = ScannerService.buildPresetCandidates(_presetMode);
+    }
+
+    setState(() {
+      _scanning = true;
+      _progress = 0.02;
+      _logs.clear();
+      _results.clear();
+    });
+
+    final cfg = ScannerConfig(
+      concurrency: _concurrency,
+      localTopN: _localTopN,
+      globalpingDelaySec: _gpDelaySec,
+      enableMtrRoute: _enableMtr,
+      skipLocalPrescreen: _skipLocal,
+      globalpingToken: _gpTokenCtrl.text.trim(),
+    );
+
+    final finalList = await _scanner.runFullScan(
+      candidates: cands,
+      config: cfg,
+      onLog: (line) {
+        if (!mounted) return;
+        setState(() => _logs.add(line));
+      },
+      onProgress: (p) {
+        if (!mounted) return;
+        setState(() => _progress = p);
+      },
+      onItemResult: (item) {
+        if (!mounted) return;
+        setState(() {
+          _results.add(item);
+          _results.sort((a, b) => a.score.compareTo(b.score));
+        });
+      },
+    );
+
+    if (!mounted) return;
+    setState(() {
+      _scanning = false;
+      if (finalList.isNotEmpty) {
+        _results
+          ..clear()
+          ..addAll(finalList);
+      }
+    });
+    _refreshVlessLinks();
+  }
+
+  void _stopScan() {
+    _scanner.cancel();
+    _snack('正在停止当前扫描...');
+  }
+
+  Future<void> _exportTextFile({required bool csv}) async {
+    final valid = _results.where((r) => r.grade != '超时/淘汰').toList();
+    if (valid.isEmpty) {
+      _snack('当前没有可导出的有效三网优选 IP');
+      return;
+    }
+    final content = csv
+        ? '${IpScanResult.csvHeader}\n${valid.map((e) => e.toCsvRow()).join('\n')}\n'
+        : '${valid.map((e) => e.toLine()).join('\n')}\n';
+    final fileName = csv ? 'ip-3net-best.csv' : 'ip-3net-best.txt';
+
+    try {
+      String? savePath;
+      if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+        savePath = await FilePicker.platform.saveFile(
+          dialogTitle: '保存三网优选 IP 文件',
+          fileName: fileName,
+        );
+      }
+      if (savePath == null) {
+        final dir = await getApplicationDocumentsDirectory();
+        savePath = '${dir.path}${Platform.pathSeparator}$fileName';
+      }
+      await File(savePath).writeAsString(content);
+      _snack('已导出到：$savePath');
+    } catch (e) {
+      await Clipboard.setData(ClipboardData(text: content));
+      _snack('写入文件失败，已自动复制到剪贴板 ($e)');
+    }
+  }
+
+  Future<void> _deployWorker() async {
+    if (_deploying) return;
+    await _savePrefs();
+    setState(() => _deploying = true);
+    try {
+      final svc = CfWorkerService();
+      final res = await svc.deployVlessWorker(
+        accountId: _cfAccountCtrl.text,
+        apiToken: _cfTokenCtrl.text,
+        workerName: _cfWorkerNameCtrl.text,
+        uuid: _uuidCtrl.text,
+        customDomain: _cfCustomDomainCtrl.text,
+        proxyIp: _cfProxyIpCtrl.text,
+      );
+      setState(() {
+        _deployedHost = res.workerHost;
+      });
+      await _savePrefs();
+      _refreshVlessLinks();
+      _snack(res.message);
+    } catch (e) {
+      _snack('部署失败：$e');
+    } finally {
+      if (mounted) setState(() => _deploying = false);
+    }
+  }
+
+  void _refreshVlessLinks() {
+    final host = _cfCustomDomainCtrl.text.trim().isNotEmpty
+        ? _cfCustomDomainCtrl.text.trim()
+        : _deployedHost;
+    if (host.isEmpty) {
+      setState(() => _vlessLinks = []);
+      return;
+    }
+    final sourceIps = _results.where((r) => r.grade != '超时/淘汰').toList();
+    setState(() {
+      _vlessLinks = CfWorkerService.buildVlessLinks(
+        workerHost: host,
+        uuid: _uuidCtrl.text.trim(),
+        ips: sourceIps,
+      );
+    });
+  }
+
+  void _showQrDialog(String title, String data) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        content: SizedBox(
+          width: 240,
+          height: 240,
+          child: Center(
+            child: QrImageView(
+              data: data,
+              size: 220,
+              backgroundColor: Colors.white,
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Clipboard.setData(ClipboardData(text: data));
+              Navigator.pop(ctx);
+              _snack('已复制节点链接');
+            },
+            child: const Text('复制链接'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isWide = MediaQuery.of(context).size.width >= 800;
+    final pages = [
+      _buildScanPage(),
+      _buildResultsPage(),
+      _buildWorkerPage(),
+      _buildSettingsPage(),
+    ];
+
+    const destinations = [
+      (Icons.radar, '三网扫描'),
+      (Icons.list_alt, '优选IP库'),
+      (Icons.cloud_upload, 'CF节点'),
+      (Icons.tune, '防风控设置'),
+    ];
+
+    if (isWide) {
+      return Scaffold(
+        body: Row(
+          children: [
+            NavigationRail(
+              selectedIndex: _tabIndex,
+              onDestinationSelected: (i) => setState(() => _tabIndex = i),
+              labelType: NavigationRailLabelType.all,
+              leading: const Padding(
+                padding: EdgeInsets.symmetric(vertical: 16),
+                child: Column(
+                  children: [
+                    Icon(Icons.bolt, size: 32, color: Color(0xFF0EA5E9)),
+                    SizedBox(height: 4),
+                    Text('CF-3Net', style: TextStyle(fontWeight: FontWeight.bold)),
+                  ],
+                ),
+              ),
+              destinations: destinations
+                  .map(
+                    (d) => NavigationRailDestination(
+                      icon: Icon(d.$1),
+                      label: Text(d.$2),
+                    ),
+                  )
+                  .toList(),
+            ),
+            const VerticalDivider(width: 1),
+            Expanded(child: pages[_tabIndex]),
+          ],
+        ),
+      );
+    }
+
+    return Scaffold(
+      appBar: AppBar(title: Text(destinations[_tabIndex].$2)),
+      body: pages[_tabIndex],
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tabIndex,
+        onDestinationSelected: (i) => setState(() => _tabIndex = i),
+        destinations: destinations
+            .map((d) => NavigationDestination(icon: Icon(d.$1), label: d.$2))
+            .toList(),
+      ),
+    );
+  }
+
+  // ==================== 页面 1：三网扫描 ====================
+  Widget _buildScanPage() {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '选择候选 IP 源',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    ChoiceChip(
+                      label: const Text('实测精品直连体检 (10个)'),
+                      selected: _presetMode == 'seeds',
+                      onSelected: (_) => setState(() => _presetMode = 'seeds'),
+                    ),
+                    ChoiceChip(
+                      label: const Text('内置 S/A 级三网精品段 (18个/24)'),
+                      selected: _presetMode == 'premium_cidr',
+                      onSelected: (_) =>
+                          setState(() => _presetMode = 'premium_cidr'),
+                    ),
+                    ChoiceChip(
+                      label: const Text('Cloudflare 官方段抽样'),
+                      selected: _presetMode == 'cloudflare_official',
+                      onSelected: (_) =>
+                          setState(() => _presetMode = 'cloudflare_official'),
+                    ),
+                    ChoiceChip(
+                      label: const Text('自定义粘贴 / 导入文件'),
+                      selected: _presetMode == 'custom',
+                      onSelected: (_) => setState(() => _presetMode = 'custom'),
+                    ),
+                  ],
+                ),
+                if (_presetMode == 'custom') ...[
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _customInputCtrl,
+                    maxLines: 4,
+                    decoration: InputDecoration(
+                      border: const OutlineInputBorder(),
+                      hintText: '每行一个 IP、IP:端口 或 CIDR（如 43.168.16.0/24）',
+                      suffixIcon: IconButton(
+                        tooltip: '导入 TXT / CSV 文件',
+                        icon: const Icon(Icons.upload_file),
+                        onPressed: _importFile,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 16,
+                  runSpacing: 4,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Switch(
+                          value: _enableMtr,
+                          onChanged: (v) => setState(() => _enableMtr = v),
+                        ),
+                        const Text('MTR 三网路由识别 (CN2/9929/CMIN2)'),
+                      ],
+                    ),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Switch(
+                          value: _skipLocal,
+                          onChanged: (v) => setState(() => _skipLocal = v),
+                        ),
+                        const Text('跳过本地初筛 (本机开代理时勾选)'),
+                      ],
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    FilledButton.icon(
+                      onPressed: _scanning ? null : _startScan,
+                      icon: const Icon(Icons.play_arrow),
+                      label: Text(_scanning ? '三网实测中...' : '开始三网优选'),
+                    ),
+                    const SizedBox(width: 12),
+                    if (_scanning)
+                      OutlinedButton.icon(
+                        onPressed: _stopScan,
+                        icon: const Icon(Icons.stop),
+                        label: const Text('停止'),
+                      ),
+                  ],
+                ),
+                if (_scanning || _progress > 0) ...[
+                  const SizedBox(height: 12),
+                  LinearProgressIndicator(value: _progress),
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '运行日志 (${_logs.length})',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 8),
+                Container(
+                  height: 260,
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: ListView.builder(
+                    itemCount: _logs.length,
+                    itemBuilder: (_, i) => Text(
+                      _logs[i],
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ==================== 页面 2：优选 IP 库 & 无账号导出 ====================
+  Widget _buildResultsPage() {
+    final valid = _results.where((r) => r.grade != '超时/淘汰').toList();
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.all(12),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                '有效三网优选 IP：${valid.length} / ${_results.length}',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              FilledButton.icon(
+                onPressed: () => _exportTextFile(csv: false),
+                icon: const Icon(Icons.description),
+                label: const Text('导出 TXT'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => _exportTextFile(csv: true),
+                icon: const Icon(Icons.table_chart),
+                label: const Text('导出 CSV'),
+              ),
+              OutlinedButton.icon(
+                onPressed: valid.isEmpty
+                    ? null
+                    : () {
+                        Clipboard.setData(
+                          ClipboardData(
+                            text: valid.map((e) => e.toLine()).join('\n'),
+                          ),
+                        );
+                        _snack('已复制 ${valid.length} 条三网优选 IP');
+                      },
+                icon: const Icon(Icons.copy),
+                label: const Text('复制全部'),
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          child: _results.isEmpty
+              ? const Center(child: Text('暂无测速结果，请先在【三网扫描】运行一次'))
+              : ListView.separated(
+                  padding: const EdgeInsets.all(12),
+                  itemCount: _results.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 8),
+                  itemBuilder: (_, i) {
+                    final r = _results[i];
+                    final isS = r.grade.startsWith('S');
+                    final isA = r.grade.startsWith('A');
+                    final badgeColor = isS
+                        ? Colors.green
+                        : isA
+                            ? Colors.blue
+                            : Colors.grey;
+                    return Card(
+                      child: ListTile(
+                        leading: CircleAvatar(
+                          backgroundColor: badgeColor.withAlpha(38),
+                          child: Text(
+                            r.grade.substring(0, 1),
+                            style: TextStyle(
+                              color: badgeColor,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                        title: Text(
+                          '${r.ip}:${r.port}  ${r.tag}',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          '电信: ${_cell(r.ctMs, r.ctLoss, r.ctRoute)}  |  '
+                          '联通: ${_cell(r.cuMs, r.cuLoss, r.cuRoute)}  |  '
+                          '移动: ${_cell(r.cmMs, r.cmLoss, r.cmRoute)}',
+                        ),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.copy),
+                          onPressed: () {
+                            Clipboard.setData(ClipboardData(text: r.ip));
+                            _snack('已复制 ${r.ip}');
+                          },
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  String _cell(double? ms, double? loss, String route) {
+    if (ms == null) return '超时';
+    final l = loss != null ? '/${loss.toStringAsFixed(0)}%' : '';
+    final rt = (route != '-' && route != 'Ping') ? '($route)' : '';
+    return '${ms.toStringAsFixed(0)}ms$l$rt';
+  }
+
+  // ==================== 页面 3：CF Workers 一键生成 VLESS 节点 ====================
+  Widget _buildWorkerPage() {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Cloudflare Workers 一键部署 VLESS（可选）',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  '无 CF 账号可直接去【优选IP库】导出纯 IP 文本文件；填入 CF 账号后可一键部署 Worker 并批量生成 VLESS 优选节点。',
+                  style: TextStyle(fontSize: 12),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _cfAccountCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Cloudflare Account ID',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _cfTokenCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Cloudflare API Token (需 Workers 脚本编辑权限)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _cfWorkerNameCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Worker 名称',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextField(
+                        controller: _cfCustomDomainCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '自定义域名 (选填，推荐)',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _uuidCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'VLESS UUID',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton(
+                      tooltip: '重新生成 UUID',
+                      icon: const Icon(Icons.refresh),
+                      onPressed: () => setState(
+                        () => _uuidCtrl.text = CfWorkerService.generateUuidV4(),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _cfProxyIpCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '回退 ProxyIP (选填，如 43.168.16.67:443)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: _deploying ? null : _deployWorker,
+                      icon: const Icon(Icons.rocket_launch),
+                      label: Text(_deploying ? '部署中...' : '一键部署 Worker'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        _refreshVlessLinks();
+                        if (_vlessLinks.isEmpty) {
+                          _snack('请先完成扫描并填写自定义域名或先部署 Worker');
+                        }
+                      },
+                      icon: const Icon(Icons.auto_fix_high),
+                      label: const Text('生成 VLESS 优选节点'),
+                    ),
+                    if (_vlessLinks.isNotEmpty) ...[
+                      OutlinedButton.icon(
+                        onPressed: () {
+                          Clipboard.setData(
+                            ClipboardData(text: _vlessLinks.join('\n')),
+                          );
+                          _snack('已复制全部 ${_vlessLinks.length} 条 VLESS 节点');
+                        },
+                        icon: const Icon(Icons.copy_all),
+                        label: const Text('复制全部节点'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: () {
+                          final b64 = CfWorkerService.buildBase64Sub(_vlessLinks);
+                          Clipboard.setData(ClipboardData(text: b64));
+                          _snack('已复制 Base64 订阅内容');
+                        },
+                        icon: const Icon(Icons.code),
+                        label: const Text('复制 Base64 订阅'),
+                      ),
+                    ],
+                  ],
+                ),
+                if (_deployedHost.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text('当前 Worker 入口：$_deployedHost'),
+                ],
+              ],
+            ),
+          ),
+        ),
+        if (_vlessLinks.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          ...List.generate(_vlessLinks.length, (i) {
+            final link = _vlessLinks[i];
+            final title = Uri.decodeComponent(link.split('#').last);
+            return Card(
+              child: ListTile(
+                title: Text(title),
+                subtitle: Text(
+                  link,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11),
+                ),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      icon: const Icon(Icons.qr_code),
+                      onPressed: () => _showQrDialog(title, link),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.copy),
+                      onPressed: () {
+                        Clipboard.setData(ClipboardData(text: link));
+                        _snack('已复制 $title');
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
+        ],
+      ],
+    );
+  }
+
+  // ==================== 页面 4：防风控与全局设置 ====================
+  Widget _buildSettingsPage() {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '防风控与探测参数',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 12),
+                Text('本地 TCP 初筛并发数：$_concurrency'),
+                Slider(
+                  value: _concurrency.toDouble(),
+                  min: 10,
+                  max: 80,
+                  divisions: 7,
+                  onChanged: (v) => setState(() => _concurrency = v.round()),
+                ),
+                Text('每轮送 Globalping 测三网数量：$_localTopN 个'),
+                Slider(
+                  value: _localTopN.toDouble(),
+                  min: 3,
+                  max: 20,
+                  divisions: 17,
+                  onChanged: (v) => setState(() => _localTopN = v.round()),
+                ),
+                Text('Globalping 每次请求间隔：$_gpDelaySec 秒（防 429 限流）'),
+                Slider(
+                  value: _gpDelaySec.toDouble(),
+                  min: 1,
+                  max: 10,
+                  divisions: 9,
+                  onChanged: (v) => setState(() => _gpDelaySec = v.round()),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _gpTokenCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Globalping Token（选填，免费注册可翻倍额度）',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                FilledButton.icon(
+                  onPressed: () async {
+                    await _savePrefs();
+                    _snack('设置已保存到本地');
+                  },
+                  icon: const Icon(Icons.save),
+                  label: const Text('保存设置'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
