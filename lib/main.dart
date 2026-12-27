@@ -60,6 +60,12 @@ class _HomeShellState extends State<HomeShell> {
   bool _scanning = false;
   double _progress = 0.0;
 
+  // 本地下载测速状态
+  double _minSpeedMBps = 5.0;
+  bool _speedTesting = false;
+  double _speedProgress = 0.0;
+  String _speedStatus = '';
+
   // 防风控与扫描设置
   int _concurrency = 50;
   int _localTopN = 0; // 0 = 不限制，给多少测多少
@@ -106,6 +112,7 @@ class _HomeShellState extends State<HomeShell> {
       _gpDelaySec = p.getInt('gpDelaySec') ?? 3;
       _enableMtr = p.getBool('enableMtr') ?? false;
       _verifyCfProxy = p.getBool('verifyCfProxy') ?? true;
+      _minSpeedMBps = p.getDouble('minSpeedMBps') ?? 5.0;
       _gpTokenCtrl.text = p.getString('gpToken') ?? '';
       _cfAccountCtrl.text = p.getString('cfAccount') ?? '';
       _cfTokenCtrl.text = p.getString('cfToken') ?? '';
@@ -124,6 +131,7 @@ class _HomeShellState extends State<HomeShell> {
     await p.setInt('gpDelaySec', _gpDelaySec);
     await p.setBool('enableMtr', _enableMtr);
     await p.setBool('verifyCfProxy', _verifyCfProxy);
+    await p.setDouble('minSpeedMBps', _minSpeedMBps);
     await p.setString('gpToken', _gpTokenCtrl.text.trim());
     await p.setString('cfAccount', _cfAccountCtrl.text.trim());
     await p.setString('cfToken', _cfTokenCtrl.text.trim());
@@ -177,6 +185,8 @@ class _HomeShellState extends State<HomeShell> {
     setState(() {
       _scanning = true;
       _progress = 0.02;
+      _speedProgress = 0.0;
+      _speedStatus = '';
       _logs.clear();
       _results.clear();
     });
@@ -227,10 +237,98 @@ class _HomeShellState extends State<HomeShell> {
     _snack('正在停止当前扫描...');
   }
 
+  List<IpScanResult> get _validResults =>
+      _results.where((r) => r.grade != '超时/淘汰').toList();
+
+  bool get _hasSpeedTested =>
+      _results.any((r) => r.downloadSpeedMBps != null);
+
+  List<IpScanResult> get _speedQualifiedResults => _validResults
+      .where(
+        (r) =>
+            r.downloadSpeedMBps != null &&
+            r.downloadSpeedMBps! >= _minSpeedMBps,
+      )
+      .toList();
+
+  void _sortResults() {
+    _results.sort((a, b) {
+      final aSpeed = a.downloadSpeedMBps;
+      final bSpeed = b.downloadSpeedMBps;
+      final aPass = aSpeed != null && aSpeed >= _minSpeedMBps;
+      final bPass = bSpeed != null && bSpeed >= _minSpeedMBps;
+      if (aPass != bPass) return aPass ? -1 : 1;
+      if (aSpeed != null && bSpeed != null) {
+        final cmp = bSpeed.compareTo(aSpeed);
+        if (cmp != 0) return cmp;
+      } else if (aSpeed != null || bSpeed != null) {
+        return aSpeed != null ? -1 : 1;
+      }
+      return a.score.compareTo(b.score);
+    });
+  }
+
+  Future<void> _startSpeedTest() async {
+    if (_speedTesting || _scanning) return;
+    final targets = _validResults;
+    if (targets.isEmpty) {
+      _snack('当前没有可测速的有效 IP，请先在【三网扫描】运行一次');
+      return;
+    }
+    await _savePrefs();
+    setState(() {
+      _speedTesting = true;
+      _speedProgress = 0.0;
+      _speedStatus = '准备开始本地下载测速（共 ${targets.length} 个有效 IP）...';
+    });
+
+    await _scanner.runDownloadSpeedTests(
+      targets: targets,
+      durationSec: 5,
+      onProgress: (p, status) {
+        if (!mounted) return;
+        setState(() {
+          _speedProgress = p;
+          _speedStatus = status;
+        });
+      },
+      onItemTested: (updated) {
+        if (!mounted) return;
+        setState(() {
+          final idx = _results.indexWhere(
+            (r) => r.ip == updated.ip && r.port == updated.port,
+          );
+          if (idx != -1) {
+            _results[idx] = updated;
+          }
+          _sortResults();
+        });
+      },
+    );
+
+    if (!mounted) return;
+    final passCount = _speedQualifiedResults.length;
+    setState(() {
+      _speedTesting = false;
+      _speedStatus =
+          '本地下载测速结束：达标 $passCount / ${targets.length} 个（标准 >= ${_minSpeedMBps.toStringAsFixed(0)} MB/s）';
+    });
+    _refreshVlessLinks();
+  }
+
+  void _stopSpeedTest() {
+    _scanner.cancelSpeedTest();
+    _snack('正在停止本地下载测速...');
+  }
+
   Future<void> _exportTextFile({required bool csv}) async {
-    final valid = _results.where((r) => r.grade != '超时/淘汰').toList();
+    final valid = _hasSpeedTested ? _speedQualifiedResults : _validResults;
     if (valid.isEmpty) {
-      _snack('当前没有可导出的有效三网优选 IP');
+      _snack(
+        _hasSpeedTested
+            ? '当前没有下载测速达标（>= ${_minSpeedMBps.toStringAsFixed(0)} MB/s）的 IP'
+            : '当前没有可导出的有效三网优选 IP',
+      );
       return;
     }
     final content = csv
@@ -294,7 +392,7 @@ class _HomeShellState extends State<HomeShell> {
       setState(() => _vlessLinks = []);
       return;
     }
-    final sourceIps = _results.where((r) => r.grade != '超时/淘汰').toList();
+    final sourceIps = _speedQualifiedResults;
     setState(() {
       _vlessLinks = CfWorkerService.buildVlessLinks(
         workerHost: host,
@@ -553,47 +651,133 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
-  // ==================== 页面 2：优选 IP 库 & 无账号导出 ====================
+  // ==================== 页面 2：优选 IP 库 & 本地下载测速 ====================
   Widget _buildResultsPage() {
-    final valid = _results.where((r) => r.grade != '超时/淘汰').toList();
+    final valid = _validResults;
+    final qualified = _speedQualifiedResults;
+    final exportSource = _hasSpeedTested ? qualified : valid;
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.all(12),
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
           child: Wrap(
             spacing: 8,
             runSpacing: 8,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Text(
-                '有效三网优选 IP：${valid.length} / ${_results.length}',
+                _hasSpeedTested
+                    ? '有效 IP：${valid.length} | 下载达标：${qualified.length}'
+                    : '有效三网优选 IP：${valid.length} / ${_results.length}',
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
               FilledButton.icon(
                 onPressed: () => _exportTextFile(csv: false),
                 icon: const Icon(Icons.description),
-                label: const Text('导出 TXT'),
+                label: Text(_hasSpeedTested ? '导出达标 TXT' : '导出 TXT'),
               ),
               OutlinedButton.icon(
                 onPressed: () => _exportTextFile(csv: true),
                 icon: const Icon(Icons.table_chart),
-                label: const Text('导出 CSV'),
+                label: Text(_hasSpeedTested ? '导出达标 CSV' : '导出 CSV'),
               ),
               OutlinedButton.icon(
-                onPressed: valid.isEmpty
+                onPressed: exportSource.isEmpty
                     ? null
                     : () {
                         Clipboard.setData(
                           ClipboardData(
-                            text: valid.map((e) => e.toLine()).join('\n'),
+                            text: exportSource.map((e) => e.toLine()).join('\n'),
                           ),
                         );
-                        _snack('已复制 ${valid.length} 条三网优选 IP');
+                        _snack('已复制 ${exportSource.length} 条优选 IP');
                       },
                 icon: const Icon(Icons.copy),
-                label: const Text('复制全部'),
+                label: Text(_hasSpeedTested ? '复制达标 IP' : '复制全部'),
               ),
             ],
+          ),
+        ),
+        // 本地下载测速控制面板
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.speed, size: 18),
+                      const SizedBox(width: 6),
+                      Text(
+                        '本地下载测速（达标阈值：>= ${_minSpeedMBps.toStringAsFixed(0)} MB/s）',
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                    ],
+                  ),
+                  Slider(
+                    value: _minSpeedMBps.clamp(1.0, 50.0),
+                    min: 1.0,
+                    max: 50.0,
+                    divisions: 49,
+                    label: '${_minSpeedMBps.toStringAsFixed(0)} MB/s',
+                    onChanged: _speedTesting
+                        ? null
+                        : (v) {
+                            setState(() {
+                              _minSpeedMBps = v.roundToDouble();
+                              _sortResults();
+                            });
+                            _refreshVlessLinks();
+                          },
+                  ),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: (_speedTesting || _scanning || valid.isEmpty)
+                            ? null
+                            : _startSpeedTest,
+                        icon: const Icon(Icons.download),
+                        label: Text(_speedTesting ? '下载测速中...' : '开始本地下载测速'),
+                      ),
+                      if (_speedTesting)
+                        OutlinedButton.icon(
+                          onPressed: _stopSpeedTest,
+                          icon: const Icon(Icons.stop),
+                          label: const Text('停止测速'),
+                        ),
+                      FilledButton.tonalIcon(
+                        onPressed: qualified.isEmpty
+                            ? null
+                            : () {
+                                _refreshVlessLinks();
+                                setState(() => _tabIndex = 2);
+                              },
+                        icon: const Icon(Icons.cloud_done),
+                        label: Text('用达标 IP 生成 CF 节点 (${qualified.length})'),
+                      ),
+                    ],
+                  ),
+                  if (_speedTesting || _speedStatus.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    if (_speedTesting)
+                      LinearProgressIndicator(value: _speedProgress),
+                    if (_speedStatus.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          _speedStatus,
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                  ],
+                ],
+              ),
+            ),
           ),
         ),
         const Divider(height: 1),
@@ -613,6 +797,9 @@ class _HomeShellState extends State<HomeShell> {
                         : isA
                             ? Colors.blue
                             : Colors.grey;
+                    final speed = r.downloadSpeedMBps;
+                    final speedPassed =
+                        speed != null && speed >= _minSpeedMBps;
                     return Card(
                       child: ListTile(
                         leading: CircleAvatar(
@@ -625,9 +812,42 @@ class _HomeShellState extends State<HomeShell> {
                             ),
                           ),
                         ),
-                        title: Text(
-                          '${r.ip}:${r.port}  ${r.tag}',
-                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        title: Wrap(
+                          spacing: 8,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              '${r.ip}:${r.port}  ${r.tag}',
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                            if (speed != null)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: (speedPassed
+                                          ? Colors.green
+                                          : Colors.orange)
+                                      .withAlpha(36),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  speedPassed
+                                      ? '${speed.toStringAsFixed(1)} MB/s 达标'
+                                      : '${speed.toStringAsFixed(1)} MB/s 未达标',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                    color: speedPassed
+                                        ? Colors.green
+                                        : Colors.orange,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                         subtitle: Text(
                           '电信: ${_cell(r.ctMs, r.ctLoss, r.ctRoute)}  |  '
@@ -659,6 +879,7 @@ class _HomeShellState extends State<HomeShell> {
 
   // ==================== 页面 3：CF Workers 一键生成 VLESS 节点 ====================
   Widget _buildWorkerPage() {
+    final qualifiedCount = _speedQualifiedResults.length;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -673,10 +894,18 @@ class _HomeShellState extends State<HomeShell> {
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 6),
-                const Text(
-                  '无 CF 账号可直接去【优选IP库】导出纯 IP 文本文件；填入 CF 账号后可一键部署 Worker 并批量生成 VLESS 优选节点。',
-                  style: TextStyle(fontSize: 12),
+                Text(
+                  '仅使用【优选IP库】本地下载测速达标（>= ${_minSpeedMBps.toStringAsFixed(0)} MB/s）的 IP 生成节点；当前达标：$qualifiedCount 个。',
+                  style: const TextStyle(fontSize: 12),
                 ),
+                if (qualifiedCount == 0) ...[
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: () => setState(() => _tabIndex = 1),
+                    icon: const Icon(Icons.speed),
+                    label: const Text('前往【优选IP库】进行本地下载测速'),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 TextField(
                   controller: _cfAccountCtrl,
@@ -760,13 +989,21 @@ class _HomeShellState extends State<HomeShell> {
                     ),
                     OutlinedButton.icon(
                       onPressed: () {
+                        if (_speedQualifiedResults.isEmpty) {
+                          _snack(
+                            '暂无下载测速达标（>= ${_minSpeedMBps.toStringAsFixed(0)} MB/s）的 IP，请先在【优选IP库】完成本地下载测速',
+                          );
+                          return;
+                        }
                         _refreshVlessLinks();
                         if (_vlessLinks.isEmpty) {
-                          _snack('请先完成扫描并填写自定义域名或先部署 Worker');
+                          _snack('请先填写自定义域名或先部署 Worker');
+                        } else {
+                          _snack('已使用 ${_vlessLinks.length} 个测速达标 IP 生成 VLESS 节点');
                         }
                       },
                       icon: const Icon(Icons.auto_fix_high),
-                      label: const Text('生成 VLESS 优选节点'),
+                      label: const Text('生成达标 VLESS 节点'),
                     ),
                     if (_vlessLinks.isNotEmpty) ...[
                       OutlinedButton.icon(

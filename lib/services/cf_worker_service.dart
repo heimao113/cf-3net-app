@@ -134,10 +134,14 @@ class CfWorkerService {
     for (var i = 0; i < ips.length; i++) {
       final item = ips[i];
       if (item.grade == '超时/淘汰') continue;
-      final label = item.tag.isNotEmpty
+      final baseLabel = item.tag.isNotEmpty
           ? '${item.tag}-${item.grade}'
           : '3Net-${i + 1}-${item.grade}';
-      final remark = Uri.encodeComponent(label);
+      final speedPart =
+          (item.downloadSpeedMBps != null && item.downloadSpeedMBps! > 0)
+              ? '-${item.downloadSpeedMBps!.toStringAsFixed(1)}MB/s'
+              : '';
+      final remark = Uri.encodeComponent('$baseLabel$speedPart');
       out.add(
         'vless://$uuid@${item.ip}:${item.port}'
         '?encryption=none&security=tls&sni=$host&fp=chrome'

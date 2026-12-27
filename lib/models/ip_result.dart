@@ -14,6 +14,7 @@ class IpScanResult {
   final String grade;
   final double score;
   final String tag;
+  final double? downloadSpeedMBps;
 
   const IpScanResult({
     required this.ip,
@@ -31,11 +32,40 @@ class IpScanResult {
     this.grade = '待评',
     this.score = 99999.0,
     this.tag = '',
+    this.downloadSpeedMBps,
   });
 
+  IpScanResult copyWith({
+    double? downloadSpeedMBps,
+    bool clearSpeed = false,
+  }) {
+    return IpScanResult(
+      ip: ip,
+      port: port,
+      localMs: localMs,
+      ctMs: ctMs,
+      ctLoss: ctLoss,
+      ctRoute: ctRoute,
+      cuMs: cuMs,
+      cuLoss: cuLoss,
+      cuRoute: cuRoute,
+      cmMs: cmMs,
+      cmLoss: cmLoss,
+      cmRoute: cmRoute,
+      grade: grade,
+      score: score,
+      tag: tag,
+      downloadSpeedMBps:
+          clearSpeed ? null : (downloadSpeedMBps ?? this.downloadSpeedMBps),
+    );
+  }
+
   String toLine() {
-    final remark = tag.isNotEmpty ? tag : grade;
-    return '$ip:$port#$remark';
+    final baseRemark = tag.isNotEmpty ? tag : grade;
+    final speedPart = (downloadSpeedMBps != null && downloadSpeedMBps! > 0)
+        ? '-${downloadSpeedMBps!.toStringAsFixed(1)}MB/s'
+        : '';
+    return '$ip:$port#$baseRemark$speedPart';
   }
 
   String toCsvRow() {
@@ -43,11 +73,11 @@ class IpScanResult {
         '${ctMs?.toStringAsFixed(1) ?? ''},${ctLoss?.toStringAsFixed(1) ?? ''},$ctRoute,'
         '${cuMs?.toStringAsFixed(1) ?? ''},${cuLoss?.toStringAsFixed(1) ?? ''},$cuRoute,'
         '${cmMs?.toStringAsFixed(1) ?? ''},${cmLoss?.toStringAsFixed(1) ?? ''},$cmRoute,'
-        '$grade,${score.toStringAsFixed(1)},$tag';
+        '$grade,${score.toStringAsFixed(1)},${downloadSpeedMBps?.toStringAsFixed(2) ?? ''},$tag';
   }
 
   static const String csvHeader =
-      'IP,端口,本地TCPms,电信ms,电信丢包%,电信线路,联通ms,联通丢包%,联通线路,移动ms,移动丢包%,移动线路,评级,综合分,备注';
+      'IP,端口,本地TCPms,电信ms,电信丢包%,电信线路,联通ms,联通丢包%,联通线路,移动ms,移动丢包%,移动线路,评级,综合分,下载速度MB/s,备注';
 }
 
 class BuiltinCidrs {

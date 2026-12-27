@@ -52,9 +52,14 @@ class ScannerService {
   };
 
   bool _cancelled = false;
+  bool _speedCancelled = false;
 
   void cancel() {
     _cancelled = true;
+  }
+
+  void cancelSpeedTest() {
+    _speedCancelled = true;
   }
 
   /// 从自由文本 / CSV / CIDR 中提取候选 IP（不截断，给多少提取多少）
@@ -329,6 +334,143 @@ class ScannerService {
         raw?.destroy();
       } catch (_) {}
     }
+  }
+
+  /// 裸 IP 直连本地下载测速（TLS + speed.cloudflare.com/__down，不走 DNS 免疫 FakeIP）
+  /// 返回实测下载速度（MB/s），失败返回 0.0
+  Future<double> testDownloadSpeed(
+    String ip,
+    int port, {
+    int durationSec = 5,
+    int maxBytes = 50 * 1024 * 1024,
+  }) async {
+    Socket? raw;
+    SecureSocket? tls;
+    try {
+      raw = await Socket.connect(
+        ip,
+        port,
+        timeout: const Duration(milliseconds: 3000),
+      );
+      tls = await SecureSocket.secure(
+        raw,
+        host: 'speed.cloudflare.com',
+        onBadCertificate: (_) => true,
+      ).timeout(const Duration(milliseconds: 4000));
+
+      tls.write(
+        'GET /__down?bytes=$maxBytes HTTP/1.1\r\n'
+        'Host: speed.cloudflare.com\r\n'
+        'User-Agent: cf-3net-app/1.3\r\n'
+        'Connection: close\r\n\r\n',
+      );
+      await tls.flush();
+
+      final headerBuf = <int>[];
+      var headerParsed = false;
+      var bodyBytes = 0;
+      final sw = Stopwatch();
+      final maxMs = durationSec * 1000;
+
+      await for (final chunk
+          in tls.timeout(const Duration(milliseconds: 4000))) {
+        if (_speedCancelled) break;
+        if (!headerParsed) {
+          headerBuf.addAll(chunk);
+          final sepIdx = _findHeaderEnd(headerBuf);
+          if (sepIdx != -1) {
+            final headerText = utf8.decode(
+              headerBuf.sublist(0, sepIdx),
+              allowMalformed: true,
+            );
+            final firstLine = headerText.split('\r\n').first;
+            if (!firstLine.contains(' 200')) {
+              return 0.0;
+            }
+            headerParsed = true;
+            sw.start();
+            bodyBytes += headerBuf.length - (sepIdx + 4);
+            headerBuf.clear();
+          } else if (headerBuf.length > 8192) {
+            return 0.0;
+          }
+        } else {
+          bodyBytes += chunk.length;
+        }
+        if (headerParsed && sw.elapsedMilliseconds >= maxMs) {
+          break;
+        }
+      }
+
+      if (!headerParsed || bodyBytes <= 0) return 0.0;
+      sw.stop();
+      final elapsedSec = sw.elapsedMilliseconds / 1000.0;
+      if (elapsedSec <= 0.05) return 0.0;
+      final mbps = (bodyBytes / (1024.0 * 1024.0)) / elapsedSec;
+      return double.parse(mbps.toStringAsFixed(2));
+    } catch (_) {
+      return 0.0;
+    } finally {
+      try {
+        tls?.destroy();
+      } catch (_) {}
+      try {
+        raw?.destroy();
+      } catch (_) {}
+    }
+  }
+
+  /// 逐个执行本地单线程下载测速，避免并发抢占带宽导致结果失真
+  Future<void> runDownloadSpeedTests({
+    required List<IpScanResult> targets,
+    int durationSec = 5,
+    required void Function(double progress, String status) onProgress,
+    required void Function(IpScanResult updated) onItemTested,
+  }) async {
+    _speedCancelled = false;
+    final testable = targets.where((r) => r.grade != '超时/淘汰').toList();
+    if (testable.isEmpty) {
+      onProgress(1.0, '没有可测速的有效 IP');
+      return;
+    }
+
+    for (var i = 0; i < testable.length; i++) {
+      if (_speedCancelled) {
+        onProgress(i / testable.length, '已手动停止下载测速（已完成 $i/${testable.length}）');
+        return;
+      }
+      final item = testable[i];
+      onProgress(
+        i / testable.length,
+        '正在本地下载测速 (${i + 1}/${testable.length})：${item.ip}:${item.port} ...',
+      );
+      final speed = await testDownloadSpeed(
+        item.ip,
+        item.port,
+        durationSec: durationSec,
+      );
+      if (_speedCancelled) {
+        onProgress(i / testable.length, '已手动停止下载测速（已完成 $i/${testable.length}）');
+        return;
+      }
+      onItemTested(item.copyWith(downloadSpeedMBps: speed));
+      onProgress(
+        (i + 1) / testable.length,
+        '(${i + 1}/${testable.length}) ${item.ip} -> ${speed.toStringAsFixed(2)} MB/s',
+      );
+    }
+  }
+
+  static int _findHeaderEnd(List<int> buf) {
+    for (var i = 0; i <= buf.length - 4; i++) {
+      if (buf[i] == 13 &&
+          buf[i + 1] == 10 &&
+          buf[i + 2] == 13 &&
+          buf[i + 3] == 10) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   Future<IpScanResult> _testViaGlobalping({
