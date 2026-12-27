@@ -15,7 +15,7 @@ class CandidateIp {
 
 class ScannerConfig {
   final int concurrency;
-  final int localTopN;
+  final int localTopN; // 0 表示不限制，给多少测多少
   final int globalpingDelaySec;
   final bool enableMtrRoute;
   final bool skipLocalPrescreen;
@@ -23,10 +23,10 @@ class ScannerConfig {
 
   const ScannerConfig({
     this.concurrency = 30,
-    this.localTopN = 8,
+    this.localTopN = 0,
     this.globalpingDelaySec = 3,
     this.enableMtrRoute = false,
-    this.skipLocalPrescreen = false,
+    this.skipLocalPrescreen = true,
     this.globalpingToken = '',
   });
 }
@@ -57,11 +57,10 @@ class ScannerService {
     _cancelled = true;
   }
 
-  /// 从自由文本 / CSV / CIDR 中提取候选 IP
+  /// 从自由文本 / CSV / CIDR 中提取候选 IP（不截断，给多少提取多少）
   static List<CandidateIp> parseCandidates(
     String rawText, {
     int samplePerCidr = 6,
-    int maxTotal = 180,
   }) {
     final rng = Random();
     final ipRegex = RegExp(
@@ -71,7 +70,6 @@ class ScannerService {
     final out = <CandidateIp>[];
 
     for (final line in rawText.split(RegExp(r'\r?\n'))) {
-      if (out.length >= maxTotal) break;
       final trimmed = line.trim();
       if (trimmed.isEmpty || trimmed.startsWith('#')) continue;
 
@@ -91,7 +89,6 @@ class ScannerService {
         if (mask >= 8 && mask <= 30) {
           final sampled = _sampleFromCidr(ipStr, mask, samplePerCidr, rng);
           for (final s in sampled) {
-            if (out.length >= maxTotal) break;
             if (seen.add(s)) {
               out.add(CandidateIp(s, port: port, tag: '$ipStr/$mask'));
             }
@@ -176,25 +173,25 @@ class ScannerService {
     _cancelled = false;
     if (candidates.isEmpty) return [];
 
-    // 阶段 1：本地并发 TCP 握手初筛
+    // 阶段 1：默认直接全量测三网（给多少测多少，不丢弃任何 IP）
     final List<(CandidateIp, double?)> selected = [];
+    final maxLimit = config.localTopN; // 0 表示不限制
     if (config.skipLocalPrescreen) {
-      onLog('已跳过本地初筛，按 /24 去重选取前 ${config.localTopN} 个进入三网实测...');
-      final seen24 = <String>{};
+      onLog(
+        maxLimit > 0
+            ? '跳过本地初筛，选取前 $maxLimit 个进入三网实测...'
+            : '全量直测模式：共 ${candidates.length} 个候选 IP，全部进入三网实测（不筛选截断）...',
+      );
       for (final c in candidates) {
-        final net24 = _net24Of(c.ip);
-        if (seen24.add(net24)) {
-          selected.add((c, null));
-          if (selected.length >= config.localTopN) break;
-        }
+        selected.add((c, null));
+        if (maxLimit > 0 && selected.length >= maxLimit) break;
       }
-      onProgress(0.3);
+      onProgress(0.2);
     } else {
-      onLog('阶段 1/2：本地并发初筛 ${candidates.length} 个候选 IP (并发 ${config.concurrency})...');
-      final localHits = <(CandidateIp, double)>[];
+      onLog('阶段 1/2：本地并发测速 ${candidates.length} 个候选 IP (并发 ${config.concurrency})...');
+      final localHits = <(CandidateIp, double?)>[];
       var done = 0;
 
-      // 分批并发，避免把手机或路由器连接数打爆
       for (var i = 0; i < candidates.length; i += config.concurrency) {
         if (_cancelled) break;
         final batch = candidates.sublist(
@@ -205,25 +202,18 @@ class ScannerService {
           batch.map((c) => _tcpPing(c.ip, c.port)),
         );
         for (var j = 0; j < batch.length; j++) {
-          final rtt = rtts[j];
-          if (rtt != null) {
-            localHits.add((batch[j], rtt));
-          }
+          localHits.add((batch[j], rtts[j]));
         }
         done += batch.length;
         onProgress(0.3 * (done / candidates.length));
       }
 
-      localHits.sort((a, b) => a.$2.compareTo(b.$2));
-      onLog('本地连通 ${localHits.length}/${candidates.length} 个，按 /24 去重取最优前 ${config.localTopN} 个。');
+      localHits.sort((a, b) => (a.$2 ?? 99999.0).compareTo(b.$2 ?? 99999.0));
+      onLog('本地测速完成，共 ${localHits.length} 个 IP 全部进入三网实测。');
 
-      final seen24 = <String>{};
       for (final item in localHits) {
-        final net24 = _net24Of(item.$1.ip);
-        if (seen24.add(net24)) {
-          selected.add((item.$1, item.$2));
-          if (selected.length >= config.localTopN) break;
-        }
+        selected.add((item.$1, item.$2));
+        if (maxLimit > 0 && selected.length >= maxLimit) break;
       }
     }
 
@@ -557,11 +547,6 @@ class ScannerService {
     } finally {
       client.close(force: true);
     }
-  }
-
-  static String _net24Of(String ip) {
-    final p = ip.split('.');
-    return p.length == 4 ? '${p[0]}.${p[1]}.${p[2]}' : ip;
   }
 
   static String _fmt(double? ms, double? loss, String route) {

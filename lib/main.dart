@@ -62,10 +62,10 @@ class _HomeShellState extends State<HomeShell> {
 
   // 防风控与扫描设置
   int _concurrency = 30;
-  int _localTopN = 8;
+  int _localTopN = 0; // 0 = 不限制，给多少测多少
   int _gpDelaySec = 3;
   bool _enableMtr = false;
-  bool _skipLocal = false;
+  bool _skipLocal = true;
   final _gpTokenCtrl = TextEditingController();
 
   // Cloudflare Workers & VLESS 设置
@@ -102,10 +102,10 @@ class _HomeShellState extends State<HomeShell> {
     final p = await SharedPreferences.getInstance();
     setState(() {
       _concurrency = p.getInt('concurrency') ?? 30;
-      _localTopN = p.getInt('localTopN') ?? 8;
+      _localTopN = p.getInt('localTopN') ?? 0;
       _gpDelaySec = p.getInt('gpDelaySec') ?? 3;
       _enableMtr = p.getBool('enableMtr') ?? false;
-      _skipLocal = p.getBool('skipLocal') ?? false;
+      _skipLocal = p.getBool('skipLocal') ?? true;
       _gpTokenCtrl.text = p.getString('gpToken') ?? '';
       _cfAccountCtrl.text = p.getString('cfAccount') ?? '';
       _cfTokenCtrl.text = p.getString('cfToken') ?? '';
@@ -861,12 +861,16 @@ class _HomeShellState extends State<HomeShell> {
                   divisions: 7,
                   onChanged: (v) => setState(() => _concurrency = v.round()),
                 ),
-                Text('每轮送 Globalping 测三网数量：$_localTopN 个'),
+                Text(
+                  _localTopN == 0
+                      ? '每轮测三网数量上限：不限制（给多少测多少）'
+                      : '每轮测三网数量上限：$_localTopN 个',
+                ),
                 Slider(
                   value: _localTopN.toDouble(),
-                  min: 3,
-                  max: 20,
-                  divisions: 17,
+                  min: 0,
+                  max: 50,
+                  divisions: 50,
                   onChanged: (v) => setState(() => _localTopN = v.round()),
                 ),
                 Text('Globalping 每次请求间隔：$_gpDelaySec 秒（防 429 限流）'),
