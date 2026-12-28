@@ -20,6 +20,8 @@ class ScannerConfig {
   final bool enableMtrRoute;
   final bool verifyCfProxy;
   final String globalpingToken;
+  final Set<String> targetIsps; // {'CT', 'CU', 'CM'} 子集
+  final bool onlyOptimizedRoute; // 仅保留命中目标运营商优化线路(CN2/9929/CMIN2)的 IP
 
   const ScannerConfig({
     this.concurrency = 50,
@@ -28,6 +30,8 @@ class ScannerConfig {
     this.enableMtrRoute = false,
     this.verifyCfProxy = true,
     this.globalpingToken = '',
+    this.targetIsps = const {'CT', 'CU', 'CM'},
+    this.onlyOptimizedRoute = false,
   });
 }
 
@@ -125,6 +129,15 @@ class ScannerService {
     if (totalHosts <= 2) return [baseIp];
 
     final result = <String>{};
+    if (count >= totalHosts - 2) {
+      for (var offset = 1; offset < totalHosts - 1; offset++) {
+        final v = netStart + offset;
+        result.add(
+          '${(v >> 24) & 0xFF}.${(v >> 16) & 0xFF}.${(v >> 8) & 0xFF}.${v & 0xFF}',
+        );
+      }
+      return result.toList();
+    }
     final maxAttempts = count * 8;
     for (var i = 0; i < maxAttempts && result.length < count; i++) {
       final offset = 1 + rng.nextInt(totalHosts - 2);
@@ -134,6 +147,87 @@ class ScannerService {
       result.add(s);
     }
     return result.toList();
+  }
+
+  /// 从用户输入解析 ASN 列表并实时拉取 BGP IPv4 前缀（通过免费 RIPEstat API）
+  Future<List<CandidateIp>> fetchAsnCandidates({
+    required String rawAsns,
+    int maxNetsPerAsn = 8,
+    int ipsPerNet = 16,
+    int port = 443,
+    required void Function(String log) onLog,
+  }) async {
+    _cancelled = false;
+    final matches = RegExp(r'(?:AS)?(\d{1,10})', caseSensitive: false)
+        .allMatches(rawAsns)
+        .map((m) => m.group(1)!)
+        .toSet()
+        .toList();
+    if (matches.isEmpty) return [];
+
+    final rng = Random();
+    final out = <CandidateIp>[];
+    final seenIp = <String>{};
+
+    for (final numStr in matches) {
+      if (_cancelled) break;
+      final asnLabel = 'AS$numStr';
+      onLog('[ASN 挖掘] 正在拉取 $asnLabel 的 BGP IPv4 宣告前缀...');
+      try {
+        final data = await _httpJson(
+          'GET',
+          'https://stat.ripe.net/data/announced-prefixes/data.json?resource=$asnLabel',
+        );
+        final prefixes =
+            (data['data']?['prefixes'] as List<dynamic>? ?? <dynamic>[]);
+        final nets24 = <String>{};
+
+        for (final item in prefixes) {
+          final p = (item as Map<String, dynamic>)['prefix'] as String? ?? '';
+          if (p.contains(':') || !p.contains('/')) continue;
+          final parts = p.split('/');
+          final mask = int.tryParse(parts[1]) ?? 32;
+          if (mask < 14 || mask > 24) continue;
+          final oct = parts[0].split('.').map(int.tryParse).toList();
+          if (oct.length != 4 || oct.any((e) => e == null)) continue;
+          final base24 = (oct[0]! << 16) | (oct[1]! << 8) | oct[2]!;
+          final cnt = 1 << (24 - mask);
+          final step = cnt > 32 ? (cnt ~/ 32) : 1;
+          var taken = 0;
+          for (var k = 0; k < cnt && taken < 32; k += step) {
+            final v = base24 + k;
+            final netStr =
+                '${(v >> 16) & 0xFF}.${(v >> 8) & 0xFF}.${v & 0xFF}.0';
+            nets24.add(netStr);
+            taken++;
+          }
+        }
+
+        if (nets24.isEmpty) {
+          onLog('  -> $asnLabel 未查到可用 IPv4 前缀');
+          continue;
+        }
+
+        final shuffled = nets24.toList()..shuffle(rng);
+        final picked = shuffled.take(maxNetsPerAsn).toList();
+        var asnIpCnt = 0;
+        for (final netBase in picked) {
+          final sampled = _sampleFromCidr(netBase, 24, ipsPerNet, rng);
+          for (final ip in sampled) {
+            if (seenIp.add(ip)) {
+              out.add(CandidateIp(ip, port: port, tag: asnLabel));
+              asnIpCnt++;
+            }
+          }
+        }
+        onLog(
+          '  -> $asnLabel 共发现 ${nets24.length} 个 /24 段，抽取 ${picked.length} 段生成 $asnIpCnt 个候选 IP',
+        );
+      } catch (e) {
+        onLog('  -> $asnLabel 拉取前缀失败: $e');
+      }
+    }
+    return out;
   }
 
   /// 生成内置模式的候选列表
@@ -252,9 +346,22 @@ class ScannerService {
       return [];
     }
 
-    // 阶段 2：Globalping 远程三网实测
-    final modeName = config.enableMtrRoute ? 'MTR 三网路由识别' : 'Ping 三网延迟丢包';
-    onLog('阶段 2/2：启动 Globalping $modeName（共 ${selected.length} 个，间隔 ${config.globalpingDelaySec}s 防风控）...');
+    // 阶段 2：Globalping 远程指定运营商实测
+    final effectiveIsps = config.targetIsps.isEmpty
+        ? const {'CT', 'CU', 'CM'}
+        : config.targetIsps;
+    final useMtr = config.enableMtrRoute || config.onlyOptimizedRoute;
+    final ispLabel = [
+      if (effectiveIsps.contains('CT')) '电信',
+      if (effectiveIsps.contains('CU')) '联通',
+      if (effectiveIsps.contains('CM')) '移动',
+    ].join('+');
+    final modeName = useMtr ? 'MTR 路由识别' : 'Ping 延迟丢包';
+    onLog(
+      '阶段 2/2：启动 Globalping [$ispLabel] $modeName'
+      '${config.onlyOptimizedRoute ? "（仅保留优化线路）" : ""}'
+      '（共 ${selected.length} 个，间隔 ${config.globalpingDelaySec}s 防风控）...',
+    );
 
     final results = <IpScanResult>[];
     for (var i = 0; i < selected.length; i++) {
@@ -264,22 +371,33 @@ class ScannerService {
       }
       final cand = selected[i].$1;
       final localMs = selected[i].$2;
-      onLog('(${i + 1}/${selected.length}) 正在三网实测 ${cand.ip} ...');
+      onLog('(${i + 1}/${selected.length}) 正在实测 ${cand.ip} [$ispLabel] ...');
 
       try {
         final res = await _testViaGlobalping(
           cand: cand,
           localMs: localMs,
-          useMtr: config.enableMtrRoute,
+          useMtr: useMtr,
           token: config.globalpingToken,
+          targetIsps: effectiveIsps,
+          onlyOptimizedRoute: config.onlyOptimizedRoute,
         );
-        results.add(res);
-        onItemResult(res);
-        onLog(
-          '  -> ${res.ip} | 电信:${_fmt(res.ctMs, res.ctLoss, res.ctRoute)} '
-          '| 联通:${_fmt(res.cuMs, res.cuLoss, res.cuRoute)} '
-          '| 移动:${_fmt(res.cmMs, res.cmLoss, res.cmRoute)} [${res.grade}]',
-        );
+        if (config.onlyOptimizedRoute && res.grade == '超时/淘汰') {
+          onLog(
+            '  -> ${res.ip} 未命中目标优化线路，已过滤 | '
+            '电信:${_fmt(res.ctMs, res.ctLoss, res.ctRoute)} '
+            '| 联通:${_fmt(res.cuMs, res.cuLoss, res.cuRoute)} '
+            '| 移动:${_fmt(res.cmMs, res.cmLoss, res.cmRoute)}',
+          );
+        } else {
+          results.add(res);
+          onItemResult(res);
+          onLog(
+            '  -> ${res.ip} | 电信:${_fmt(res.ctMs, res.ctLoss, res.ctRoute)} '
+            '| 联通:${_fmt(res.cuMs, res.cuLoss, res.cuRoute)} '
+            '| 移动:${_fmt(res.cmMs, res.cmLoss, res.cmRoute)} [${res.grade}]',
+          );
+        }
       } on _RateLimitException {
         onLog('[防风控] 触发 Globalping 429 限流，已自动熔断保护配额（可在设置页填入免费 Globalping Token 提额）。');
         break;
@@ -490,14 +608,19 @@ class ScannerService {
     required double? localMs,
     required bool useMtr,
     required String token,
+    required Set<String> targetIsps,
+    required bool onlyOptimizedRoute,
   }) async {
-    final locs = [
-      {'country': 'CN', 'asn': 4134, 'limit': useMtr ? 1 : 2},
-      {'country': 'CN', 'asn': 4837, 'limit': useMtr ? 1 : 2},
-      {'country': 'CN', 'asn': 9808, 'limit': useMtr ? 1 : 2},
+    final locs = <Map<String, dynamic>>[
+      if (targetIsps.contains('CT'))
+        {'country': 'CN', 'asn': 4134, 'limit': useMtr ? 1 : 2},
+      if (targetIsps.contains('CU'))
+        {'country': 'CN', 'asn': 4837, 'limit': useMtr ? 1 : 2},
+      if (targetIsps.contains('CM'))
+        {'country': 'CN', 'asn': 9808, 'limit': useMtr ? 1 : 2},
     ];
     final fallbackLocs = [
-      {'country': 'CN', 'limit': useMtr ? 3 : 6},
+      {'country': 'CN', 'limit': useMtr ? max(2, targetIsps.length) : 6},
     ];
 
     Map<String, dynamic> createResp;
@@ -540,7 +663,14 @@ class ScannerService {
       if (data['status'] != 'in-progress') break;
     }
 
-    return _parseGlobalpingData(cand, localMs, data, useMtr);
+    return _parseGlobalpingData(
+      cand,
+      localMs,
+      data,
+      useMtr,
+      targetIsps,
+      onlyOptimizedRoute,
+    );
   }
 
   IpScanResult _parseGlobalpingData(
@@ -548,6 +678,8 @@ class ScannerService {
     double? localMs,
     Map<String, dynamic> data,
     bool useMtr,
+    Set<String> targetIsps,
+    bool onlyOptimizedRoute,
   ) {
     final resultsList = (data['results'] as List<dynamic>? ?? []);
     final ctItems = <Map<String, dynamic>>[];
@@ -571,7 +703,14 @@ class ScannerService {
     final cu = _extractIspMetric(cuItems, 'CU', useMtr);
     final cm = _extractIspMetric(cmItems, 'CM', useMtr);
 
-    final validMetrics = [ct, cu, cm].where((m) => m.avg != null).toList();
+    final selectedMetrics = <_IspMetric>[
+      if (targetIsps.contains('CT')) ct,
+      if (targetIsps.contains('CU')) cu,
+      if (targetIsps.contains('CM')) cm,
+    ];
+    final validMetrics = selectedMetrics.where((m) => m.avg != null).toList();
+    final targetCount = selectedMetrics.length;
+
     double score = 99999.0;
     if (validMetrics.isNotEmpty) {
       final meanRtt =
@@ -579,22 +718,41 @@ class ScannerService {
       final meanLoss =
           validMetrics.map((m) => m.loss ?? 0.0).reduce((a, b) => a + b) /
               validMetrics.length;
-      final missingPenalty = (3 - validMetrics.length) * 300.0;
+      final missingPenalty = (targetCount - validMetrics.length) * 300.0;
       score = double.parse(
         (meanRtt + meanLoss * 15.0 + missingPenalty).toStringAsFixed(1),
       );
     }
 
-    final premiumCount = (ct.premium ? 1 : 0) + (cu.premium ? 1 : 0) + (cm.premium ? 1 : 0);
+    final ctHit = targetIsps.contains('CT') && ct.premium;
+    final cuHit = targetIsps.contains('CU') && cu.premium;
+    final cmHit = targetIsps.contains('CM') && cm.premium;
+    final premiumCount = (ctHit ? 1 : 0) + (cuHit ? 1 : 0) + (cmHit ? 1 : 0);
+
     String grade;
-    if (premiumCount >= 2 || (validMetrics.length == 3 && score < 120)) {
-      grade = 'S级精品';
-    } else if (premiumCount == 1 || (validMetrics.length >= 2 && score < 220)) {
-      grade = 'A级优选';
-    } else if (validMetrics.isNotEmpty && score < 500) {
-      grade = 'B级可用';
+    if (onlyOptimizedRoute) {
+      // 仅保留命中目标优化线路的 IP；若勾选了电信，优先要求电信命中 CN2
+      final passed = targetIsps.contains('CT') ? ctHit : (premiumCount >= 1);
+      if (!passed) {
+        grade = '超时/淘汰';
+      } else if (premiumCount >= 2 || (targetCount == 1 && premiumCount == 1)) {
+        grade = 'S级精品';
+      } else {
+        grade = 'A级优选';
+      }
     } else {
-      grade = '超时/淘汰';
+      if ((targetIsps.contains('CT') && ctHit && premiumCount >= 2) ||
+          (!targetIsps.contains('CT') && premiumCount >= 1) ||
+          (validMetrics.length == targetCount && score < 120)) {
+        grade = 'S级精品';
+      } else if (premiumCount >= 1 ||
+          (validMetrics.length >= max(1, targetCount - 1) && score < 220)) {
+        grade = 'A级优选';
+      } else if (validMetrics.isNotEmpty && score < 500) {
+        grade = 'B级可用';
+      } else {
+        grade = '超时/淘汰';
+      }
     }
 
     return IpScanResult(

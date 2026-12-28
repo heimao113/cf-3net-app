@@ -54,12 +54,32 @@ class _HomeShellState extends State<HomeShell> {
   // 扫描状态
   final _scanner = ScannerService();
   final _customInputCtrl = TextEditingController();
+  final _asnInputCtrl = TextEditingController(text: 'AS906 AS139659');
   final _logScrollCtrl = ScrollController();
   final _logs = <String>[];
   final _results = <IpScanResult>[];
   String _presetMode = 'seeds';
   bool _scanning = false;
   double _progress = 0.0;
+
+  // 指定 ASN 挖掘参数与目标运营商筛选
+  int _asnNetsPerAsn = 8;
+  int _asnIpsPerNet = 16;
+  bool _targetCt = true;
+  bool _targetCu = true;
+  bool _targetCm = true;
+  bool _onlyOptimizedRoute = false;
+
+  static const List<(String, String)> _quickAsns = [
+    ('AS906', 'DMIT'),
+    ('AS139659', 'Lucidacloud'),
+    ('AS209554', 'ISIF'),
+    ('AS139341', 'ACE'),
+    ('AS63888', 'DATAWING'),
+    ('AS25820', 'BWH'),
+    ('AS45102', '阿里云'),
+    ('AS57695', 'Misaka'),
+  ];
 
   // 本地下载测速状态
   double _minSpeedMBps = 5.0;
@@ -95,6 +115,7 @@ class _HomeShellState extends State<HomeShell> {
   @override
   void dispose() {
     _customInputCtrl.dispose();
+    _asnInputCtrl.dispose();
     _logScrollCtrl.dispose();
     _gpTokenCtrl.dispose();
     _cfAccountCtrl.dispose();
@@ -115,6 +136,13 @@ class _HomeShellState extends State<HomeShell> {
       _enableMtr = p.getBool('enableMtr') ?? false;
       _verifyCfProxy = p.getBool('verifyCfProxy') ?? true;
       _minSpeedMBps = p.getDouble('minSpeedMBps') ?? 5.0;
+      _asnInputCtrl.text = p.getString('asnInput') ?? 'AS906 AS139659';
+      _asnNetsPerAsn = p.getInt('asnNetsPerAsn') ?? 8;
+      _asnIpsPerNet = p.getInt('asnIpsPerNet') ?? 16;
+      _targetCt = p.getBool('targetCt') ?? true;
+      _targetCu = p.getBool('targetCu') ?? true;
+      _targetCm = p.getBool('targetCm') ?? true;
+      _onlyOptimizedRoute = p.getBool('onlyOptimizedRoute') ?? false;
       _gpTokenCtrl.text = p.getString('gpToken') ?? '';
       _cfAccountCtrl.text = p.getString('cfAccount') ?? '';
       _cfTokenCtrl.text = p.getString('cfToken') ?? '';
@@ -134,6 +162,13 @@ class _HomeShellState extends State<HomeShell> {
     await p.setBool('enableMtr', _enableMtr);
     await p.setBool('verifyCfProxy', _verifyCfProxy);
     await p.setDouble('minSpeedMBps', _minSpeedMBps);
+    await p.setString('asnInput', _asnInputCtrl.text.trim());
+    await p.setInt('asnNetsPerAsn', _asnNetsPerAsn);
+    await p.setInt('asnIpsPerNet', _asnIpsPerNet);
+    await p.setBool('targetCt', _targetCt);
+    await p.setBool('targetCu', _targetCu);
+    await p.setBool('targetCm', _targetCm);
+    await p.setBool('onlyOptimizedRoute', _onlyOptimizedRoute);
     await p.setString('gpToken', _gpTokenCtrl.text.trim());
     await p.setString('cfAccount', _cfAccountCtrl.text.trim());
     await p.setString('cfToken', _cfTokenCtrl.text.trim());
@@ -169,20 +204,41 @@ class _HomeShellState extends State<HomeShell> {
     _snack('已导入文件：${picked.name}');
   }
 
+  void _appendLog(String line) {
+    if (!mounted) return;
+    setState(() {
+      _logs.add(line);
+      if (_logs.length > 1000) {
+        _logs.removeRange(0, _logs.length - 1000);
+      }
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_logScrollCtrl.hasClients) {
+        _logScrollCtrl.jumpTo(_logScrollCtrl.position.maxScrollExtent);
+      }
+    });
+  }
+
+  void _toggleQuickAsn(String asn) {
+    final current = _asnInputCtrl.text
+        .split(RegExp(r'[\s,;]+'))
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (current.any((e) => e.toUpperCase() == asn.toUpperCase())) {
+      current.removeWhere((e) => e.toUpperCase() == asn.toUpperCase());
+    } else {
+      current.add(asn);
+    }
+    setState(() => _asnInputCtrl.text = current.join(' '));
+  }
+
   Future<void> _startScan() async {
     if (_scanning) return;
-    await _savePrefs();
-
-    List<CandidateIp> cands;
-    if (_presetMode == 'custom') {
-      cands = ScannerService.parseCandidates(_customInputCtrl.text);
-      if (cands.isEmpty) {
-        _snack('请先粘贴或导入包含 IP / CIDR 的内容');
-        return;
-      }
-    } else {
-      cands = ScannerService.buildPresetCandidates(_presetMode);
+    if (!_targetCt && !_targetCu && !_targetCm) {
+      _snack('请至少选择一个目标运营商（电信 / 联通 / 移动）');
+      return;
     }
+    await _savePrefs();
 
     setState(() {
       _scanning = true;
@@ -193,32 +249,51 @@ class _HomeShellState extends State<HomeShell> {
       _results.clear();
     });
 
+    List<CandidateIp> cands;
+    if (_presetMode == 'custom') {
+      cands = ScannerService.parseCandidates(_customInputCtrl.text);
+      if (cands.isEmpty) {
+        setState(() => _scanning = false);
+        _snack('请先粘贴或导入包含 IP / CIDR 的内容');
+        return;
+      }
+    } else if (_presetMode == 'asn') {
+      cands = await _scanner.fetchAsnCandidates(
+        rawAsns: _asnInputCtrl.text,
+        maxNetsPerAsn: _asnNetsPerAsn,
+        ipsPerNet: _asnIpsPerNet,
+        onLog: _appendLog,
+      );
+      if (cands.isEmpty) {
+        if (mounted) setState(() => _scanning = false);
+        _snack('未从指定 ASN 拉取到有效 IPv4 候选，请检查 ASN 格式或网络');
+        return;
+      }
+    } else {
+      cands = ScannerService.buildPresetCandidates(_presetMode);
+    }
+
+    final targetIsps = <String>{
+      if (_targetCt) 'CT',
+      if (_targetCu) 'CU',
+      if (_targetCm) 'CM',
+    };
+
     final cfg = ScannerConfig(
       concurrency: _concurrency,
       localTopN: _localTopN,
       globalpingDelaySec: _gpDelaySec,
-      enableMtrRoute: _enableMtr,
+      enableMtrRoute: _enableMtr || _onlyOptimizedRoute,
       verifyCfProxy: _verifyCfProxy,
       globalpingToken: _gpTokenCtrl.text.trim(),
+      targetIsps: targetIsps,
+      onlyOptimizedRoute: _onlyOptimizedRoute,
     );
 
     final finalList = await _scanner.runFullScan(
       candidates: cands,
       config: cfg,
-      onLog: (line) {
-        if (!mounted) return;
-        setState(() {
-          _logs.add(line);
-          if (_logs.length > 1000) {
-            _logs.removeRange(0, _logs.length - 1000);
-          }
-        });
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (_logScrollCtrl.hasClients) {
-            _logScrollCtrl.jumpTo(_logScrollCtrl.position.maxScrollExtent);
-          }
-        });
-      },
+      onLog: _appendLog,
       onProgress: (p) {
         if (!mounted) return;
         setState(() => _progress = p);
@@ -550,12 +625,69 @@ class _HomeShellState extends State<HomeShell> {
                           setState(() => _presetMode = 'cloudflare_official'),
                     ),
                     ChoiceChip(
+                      label: const Text('指定 ASN 挖掘'),
+                      selected: _presetMode == 'asn',
+                      onSelected: (_) => setState(() => _presetMode = 'asn'),
+                    ),
+                    ChoiceChip(
                       label: const Text('自定义粘贴 / 导入文件'),
                       selected: _presetMode == 'custom',
                       onSelected: (_) => setState(() => _presetMode = 'custom'),
                     ),
                   ],
                 ),
+                if (_presetMode == 'asn') ...[
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _asnInputCtrl,
+                    decoration: const InputDecoration(
+                      border: OutlineInputBorder(),
+                      labelText: '输入一个或多个 ASN（空格/逗号分隔，如 AS906 AS139659）',
+                      hintText: 'AS906 AS139659 AS209554',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: _quickAsns.map((item) {
+                      final active = _asnInputCtrl.text
+                          .toUpperCase()
+                          .contains(item.$1);
+                      return ActionChip(
+                        label: Text('${item.$1} ${item.$2}'),
+                        avatar: active
+                            ? const Icon(Icons.check, size: 16)
+                            : const Icon(Icons.add, size: 16),
+                        onPressed: () => _toggleQuickAsn(item.$1),
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 8),
+                  Text('每个 ASN 抽取 /24 段数：$_asnNetsPerAsn 段'),
+                  Slider(
+                    value: _asnNetsPerAsn.clamp(1, 30).toDouble(),
+                    min: 1,
+                    max: 30,
+                    divisions: 29,
+                    onChanged: (v) =>
+                        setState(() => _asnNetsPerAsn = v.round()),
+                  ),
+                  Text(
+                    _asnIpsPerNet >= 254
+                        ? '每个 /24 扫描 IP 数：254（全段精扫）'
+                        : '每个 /24 抽样 IP 数：$_asnIpsPerNet 个',
+                  ),
+                  Slider(
+                    value: _asnIpsPerNet.clamp(4, 254).toDouble(),
+                    min: 4,
+                    max: 254,
+                    divisions: 25,
+                    onChanged: (v) => setState(
+                      () => _asnIpsPerNet = v >= 250 ? 254 : v.round(),
+                    ),
+                  ),
+                ],
                 if (_presetMode == 'custom') ...[
                   const SizedBox(height: 12),
                   TextField(
@@ -573,6 +705,42 @@ class _HomeShellState extends State<HomeShell> {
                   ),
                 ],
                 const SizedBox(height: 12),
+                const Text(
+                  '目标运营商筛选（按需勾选，单选省 2/3 配额）',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    FilterChip(
+                      label: const Text('电信 (CT / CN2)'),
+                      selected: _targetCt,
+                      onSelected: (v) {
+                        if (!v && !_targetCu && !_targetCm) return;
+                        setState(() => _targetCt = v);
+                      },
+                    ),
+                    FilterChip(
+                      label: const Text('联通 (CU / 9929)'),
+                      selected: _targetCu,
+                      onSelected: (v) {
+                        if (!v && !_targetCt && !_targetCm) return;
+                        setState(() => _targetCu = v);
+                      },
+                    ),
+                    FilterChip(
+                      label: const Text('移动 (CM / CMIN2)'),
+                      selected: _targetCm,
+                      onSelected: (v) {
+                        if (!v && !_targetCt && !_targetCu) return;
+                        setState(() => _targetCm = v);
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
                 Wrap(
                   spacing: 16,
                   runSpacing: 4,
@@ -581,10 +749,25 @@ class _HomeShellState extends State<HomeShell> {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Switch(
-                          value: _enableMtr,
-                          onChanged: (v) => setState(() => _enableMtr = v),
+                          value: _enableMtr || _onlyOptimizedRoute,
+                          onChanged: _onlyOptimizedRoute
+                              ? null
+                              : (v) => setState(() => _enableMtr = v),
                         ),
-                        const Text('MTR 三网路由识别 (CN2/9929/CMIN2)'),
+                        const Text('MTR 路由识别 (CN2/9929/CMIN2)'),
+                      ],
+                    ),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Switch(
+                          value: _onlyOptimizedRoute,
+                          onChanged: (v) => setState(() {
+                            _onlyOptimizedRoute = v;
+                            if (v) _enableMtr = true;
+                          }),
+                        ),
+                        const Text('仅保留优化线路 (勾选电信时优先 CN2)'),
                       ],
                     ),
                     Row(
